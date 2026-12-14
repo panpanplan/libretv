@@ -101,6 +101,8 @@ PASSWORD=your-password npm run build
 PASSWORD=your-password npm start   # 监听 8080
 ```
 
+> 在 IDE 内置终端启动时，若出现「未登录正常、登录后全部请求 500」，通常是 IDE 注入的 `NODE_OPTIONS` 预加载钩子拦截了服务端出网请求；用 `scripts/start.sh` 启动可规避。详见[本机部署记录](docs/Local-Deployment.md)。
+
 ### 环境变量
 
 | 变量 | 必填 | 说明 |

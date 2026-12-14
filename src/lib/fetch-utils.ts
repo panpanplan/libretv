@@ -47,10 +47,36 @@ export interface SafeRedirectOptions {
   headerTimeoutMs?: number;
 }
 
-/** 需要原样透传的中断/超时语义：调用方靠 name 判定「超时」，不能被包装成普通错误 */
+/**
+ * 递归取出 err 的 cause 链（含 err 自身）。
+ * undici 常把真实系统错误埋在多层 cause 里，直接 cause 可能只是无意义的包装
+ * （如代理 CONNECT 返回 503 时，直接 cause 是 "Request was cancelled."，真正原因
+ * 在更深层的 "Proxy response (503) !== 200 when HTTP Tunneling"）。
+ */
+function getCauseChain(err: unknown): Array<Error & { code?: string }> {
+  const chain: Array<Error & { code?: string }> = [];
+  let cur: unknown = err;
+  let guard = 0;
+  // cause 可能是 Error 实例，也可能是 plain object（如 undici/测试构造的
+  // { code, message }），两者都要纳入，否则根因会被漏掉。
+  while (cur && typeof cur === 'object' && guard++ < 12) {
+    chain.push(cur as Error & { code?: string });
+    const next = (cur as { cause?: unknown }).cause;
+    if (!next || next === cur) break;
+    cur = next;
+  }
+  return chain;
+}
+
+/** 需要原样透传的中断/超时语义：调用方靠 name 判定「超时」，不能被包装成普通错误。
+ *  注意：代理隧道失败（message 含 proxy/tunnel）虽带 AbortError/UND_ERR_ABORTED，
+ *  但不是超时也不是客户端主动断开，不能在此命中——否则根因会被原样吞掉，
+ *  用户看不到「代理返回 503」。 */
 function isAbortOrTimeout(value: unknown): boolean {
   if (!(value instanceof Error)) return false;
   const code = (value as { code?: string }).code;
+  const msg = value.message || '';
+  if (/proxy response|tunnel failed|connect tunnel/i.test(msg)) return false;
   return value.name === 'TimeoutError' || value.name === 'AbortError'
     || code === 'ABORT_ERR' || code === 'UND_ERR_TIMEOUT' || code === 'UND_ERR_HEADERS_TIMEOUT'
     || code === 'UND_ERR_BODY_TIMEOUT';
@@ -59,36 +85,71 @@ function isAbortOrTimeout(value: unknown): boolean {
 /**
  * 归一化上游请求异常：
  * 1. 连接层 SSRF 拦截 → 换成用户可读的拒绝原因；
- * 2. 其余 `TypeError: fetch failed` → undici 把真实原因挂在 err.cause 上
- *    （ENOTFOUND / EAI_AGAIN / ECONNREFUSED / 证书错误 / 跨版本 dispatcher 被拒…），
- *    只把「fetch failed」抛给用户等于没有诊断信息（issue #969 的排查就卡在这里），
- *    所以把 cause 的 code + message 提上来，同时保留 cause 链不丢原始对象；
- * 3. 超时/主动中断原样抛出，别让调用方的 TimeoutError 判定落空。
+ * 2. 超时 / 客户端主动中断 → 原样抛出，调用方靠 name 判定（别让 TimeoutError 落空）；
+ * 3. 其余错误 → 递归 cause 链找到真正根因，把 code + message 提上来。
+ *    特别地，代理 CONNECT 隧道失败（代理返回 502/503）会明确点出「代理」，
+ *    避免只显示无意义的 "Request was cancelled." 而无从排查。
  */
 function normalizeSSRFError(err: unknown): never {
-  const cause = (err as { cause?: unknown } | undefined)?.cause;
-  if (
-    cause &&
-    typeof cause === 'object' &&
-    'code' in cause &&
-    (cause as { code?: string }).code === 'ERR_SSRF_BLOCKED'
-  ) {
-    const message = (cause as { message?: string }).message;
-    throw new Error(`连接目标被拒绝: ${message || '目标地址被拒绝'}`);
+  const chain = getCauseChain(err);
+
+  // 1. SSRF 拦截（链中任意一层，防御包装层级变化）
+  const ssrf = chain.find((e) => (e as { code?: string }).code === 'ERR_SSRF_BLOCKED');
+  if (ssrf) {
+    throw new Error(`连接目标被拒绝: ${ssrf.message || '目标地址被拒绝'}`);
   }
 
-  if (cause instanceof Error && !isAbortOrTimeout(cause) && !isAbortOrTimeout(err)) {
-    const code = (cause as { code?: string }).code;
-    const detail = [code, cause.message].filter(Boolean).join(' ');
-    if (detail) {
-      const wrapped = new Error(`上游请求失败: ${detail}`, { cause: err });
-      // 原始 cause 上的 code 同时挂到顶层，方便按码分类统计与调用方判断
-      if (code) (wrapped as Error & { code?: string }).code = code;
-      throw wrapped;
-    }
+  // 2. 超时 / 主动中断原样抛出
+  if (chain.some(isAbortOrTimeout)) {
+    throw err;
+  }
+
+  // 3. 取最深层根因的 code + message
+  const root = chain[chain.length - 1];
+  const rootCode = (root as { code?: string } | undefined)?.code;
+  const rootMsg = root?.message;
+  const detail = [rootCode, rootMsg].filter(Boolean).join(' ');
+
+  // 代理隧道失败：优先展示代理层的真实响应，明确标注是代理问题
+  const proxyFail = chain.find((e) =>
+    /proxy response|tunnel failed|connect tunnel/i.test(e.message || '') ||
+    ((e as { code?: string }).code === 'UND_ERR_ABORTED' && /\b50[23]\b/.test(e.message || ''))
+  );
+
+  let message = detail;
+  if (proxyFail) {
+    const extra = root && root !== proxyFail && detail ? `（${detail}）` : '';
+    message = `代理 CONNECT 隧道失败: ${proxyFail.message}${extra}`;
+  }
+
+  if (message) {
+    const wrapped = new Error(`上游请求失败: ${message}`, { cause: err });
+    // 根因 code 挂到顶层，方便按码分类统计与调用方判断
+    if (rootCode) (wrapped as Error & { code?: string }).code = rootCode;
+    throw wrapped;
   }
 
   throw err;
+}
+
+/** 瞬时网络错误：重试有望成功（代理隧道 503、连接重置、超时、DNS 抖动等）。
+ *  客户端主动断开（abort）与业务层 4xx 不在此列，不应重试以免放大问题。 */
+const TRANSIENT_CODES = new Set([
+  'ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND',
+  'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH',
+  'UND_ERR_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT',
+]);
+function isTransientError(err: unknown): boolean {
+  for (const e of getCauseChain(err)) {
+    const code = (e as { code?: string }).code;
+    const msg = e.message || '';
+    if (code && TRANSIENT_CODES.has(code)) return true;
+    if (e.name === 'TimeoutError') return true;
+    if (/proxy response|tunnel failed|connect tunnel/i.test(msg)) return true;
+    if (code === 'UND_ERR_ABORTED' && /\b50[23]\b/.test(msg)) return true;
+  }
+  return false;
 }
 
 /**
@@ -149,16 +210,23 @@ export async function fetchUpstream(url: string, options: FetchOptions = {}): Pr
 
 /** 同 fetchUpstream，额外返回重定向后的最终 URL */
 export async function fetchUpstreamWithMeta(url: string, options: FetchOptions = {}): Promise<FetchResult> {
-  const { timeoutMs = 8000, retries = 0, safeRedirects = true, allowPrivate = false, ...init } = options;
+  const { timeoutMs = 8000, retries, safeRedirects = true, allowPrivate = false, ...init } = options;
+  // 重试次数：调用方显式指定优先（含 0）；未指定时读 MAX_RETRIES（默认 1）。
+  // 仅对瞬时网络错误重试，非瞬时错误（4xx、客户端主动断开）立即失败，避免无谓放大。
+  const retryCount = (() => {
+    if (typeof retries === 'number') return retries;
+    const n = parseInt(process.env.MAX_RETRIES || '1', 10);
+    return Number.isFinite(n) ? n : 1;
+  })();
   // 与 fetchWithSafeRedirects 同一口径（#980）：连接层放行内网＝直播口径 + 部署开关
   const connectAllowPrivate = allowPrivate && allowLivePrivate();
-  // 外部 signal（调用方的总死线中断）与单次超时合并：任一触发即中断请求
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const signal = init.signal
-    ? AbortSignal.any([init.signal, timeoutSignal])
-    : timeoutSignal;
   let lastError: unknown;
-  for (let attempt = 0; attempt <= retries; attempt++) {
+  for (let attempt = 0; attempt <= retryCount; attempt++) {
+    // 单次超时每次重试重置；调用方传入的总死线 signal（init.signal）跨重试共享
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = init.signal
+      ? AbortSignal.any([init.signal, timeoutSignal])
+      : timeoutSignal;
     try {
       if (!safeRedirects) {
         // 这条快捷路径不经过 fetchWithSafeRedirects 的逐跳预检，原本只靠连接层
@@ -186,6 +254,13 @@ export async function fetchUpstreamWithMeta(url: string, options: FetchOptions =
       return await fetchWithSafeRedirects(url, { ...init, signal }, { allowPrivate });
     } catch (err) {
       lastError = err;
+      // 非瞬时错误（业务 4xx / 客户端主动断开等）不重试，直接抛出
+      if (!isTransientError(err)) break;
+      // 还有下一次重试则短暂退避：瞬时故障（如代理 503、连接重置）立即重试
+      // 往往还没恢复，隔几百毫秒成功率明显更高。
+      if (attempt < retryCount) {
+        await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+      }
     }
   }
   throw lastError instanceof Error ? lastError : new Error('上游请求失败');

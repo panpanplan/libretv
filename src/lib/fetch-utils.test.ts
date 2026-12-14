@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fetchUpstream } from './fetch-utils';
 
 /**
@@ -126,5 +126,66 @@ describe('fetchUpstream 安全跳转', () => {
     vi.stubGlobal('fetch', vi.fn(() => Promise.reject(err)));
     const thrown = await rejection(fetchUpstream(PUBLIC_URL));
     expect(thrown).toBe(err);
+  });
+});
+
+describe('fetchUpstream 错误诊断与重试', () => {
+  const prev = process.env.MAX_RETRIES;
+  beforeEach(() => { process.env.MAX_RETRIES = '1'; });
+  afterEach(() => {
+    if (prev === undefined) delete process.env.MAX_RETRIES; else process.env.MAX_RETRIES = prev;
+    vi.unstubAllGlobals();
+  });
+
+  /** 构造 undici 代理 CONNECT 503 的真实错误链形状（普通 Error，name/code 可写，与真实 undici 一致） */
+  function proxy503Error() {
+    const deepest = new Error('Proxy response (503) !== 200 when HTTP Tunneling');
+    deepest.name = 'AbortError';
+    (deepest as Error & { code?: string }).code = 'UND_ERR_ABORTED';
+    const mid = new Error('Request was cancelled.');
+    (mid as Error & { cause?: unknown }).cause = deepest;
+    const top = new TypeError('fetch failed');
+    (top as Error & { cause?: unknown }).cause = mid;
+    return top;
+  }
+
+  it('代理 CONNECT 503 时暴露真实原因，不停在无意义的 Request was cancelled', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(proxy503Error())));
+    const thrown = await rejection(fetchUpstream(PUBLIC_URL));
+    expect(thrown.message).toContain('代理 CONNECT 隧道失败');
+    expect(thrown.message).toContain('Proxy response (503)');
+    expect(thrown.message).not.toContain('Request was cancelled');
+  });
+
+  it('瞬时网络错误（代理 503）会自动重试，第二次成功', async () => {
+    let calls = 0;
+    vi.stubGlobal('fetch', vi.fn(() => {
+      calls += 1;
+      if (calls === 1) return Promise.reject(proxy503Error());
+      return Promise.resolve(new Response('ok', { status: 200 }));
+    }));
+    const res = await fetchUpstream(PUBLIC_URL);
+    expect(res.status).toBe(200);
+    expect(calls).toBe(2);
+  });
+
+  it('非瞬时错误（证书问题）不重试，直接抛出', async () => {
+    const err = Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('unable to verify the first certificate'), {
+        code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+      }),
+    });
+    let calls = 0;
+    vi.stubGlobal('fetch', vi.fn(() => { calls += 1; return Promise.reject(err); }));
+    await expect(fetchUpstream(PUBLIC_URL)).rejects.toThrow(/UNABLE_TO_VERIFY_LEAF_SIGNATURE/);
+    expect(calls).toBe(1);
+  });
+
+  it('客户端主动断开（非代理 abort）不重试', async () => {
+    const abort = new DOMException('The operation was aborted', 'AbortError');
+    let calls = 0;
+    vi.stubGlobal('fetch', vi.fn(() => { calls += 1; return Promise.reject(abort); }));
+    await expect(fetchUpstream(PUBLIC_URL)).rejects.toThrow();
+    expect(calls).toBe(1);
   });
 });
