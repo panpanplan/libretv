@@ -71,6 +71,15 @@ export function isPrivateIP(ip: string): boolean {
   return isBlockedIP(stripBrackets(ip.trim()));
 }
 
+/**
+ * 代理客户端 Fake IP 模式（Surge / Clash / MacPacket 等）把所有域名解析到
+ * 198.18.0.0/15 基准测试段，由代理按域名接管转发。系统 DNS 被这类软件接管时，
+ * dns.lookup 拿到的并非目标真实 IP，据此判定 SSRF 会误杀全部公网域名。
+ */
+function isProxyFakeIP(ip: string): boolean {
+  return ip.startsWith('198.18.') || ip.startsWith('198.19.');
+}
+
 const BLOCKED_HOSTNAMES = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1']);
 
 /** URL 字面量校验：协议白名单 + 主机名/字面量 IP 黑名单 */
@@ -97,6 +106,13 @@ export async function isBlockedByDNS(urlString: string): Promise<boolean> {
       return isPrivateIP(hostname);
     }
     const result = await dns.lookup(hostname, { all: true });
+    // 以下两种情况 dns.lookup 结果都不是目标真实 IP，不能据此判定 SSRF：
+    // 1) 代理模式（且目标未命中 NO_PROXY 直连）：域名由代理解析并建立连接；
+    // 2) 系统 DNS 被代理客户端 Fake IP 模式接管：所有域名解析到 198.18.0.0/15。
+    // 字面量私网 IP 已在上方分支拦下，域名交由代理侧访问控制兜底。
+    const proxyActive = !!getUpstreamProxyUrl() && !isNoProxyHost(hostname);
+    const fakeIPPolluted = result.length > 0 && result.every((r) => isProxyFakeIP(r.address));
+    if (proxyActive || fakeIPPolluted) return false;
     return result.some((r) => isPrivateIP(r.address));
   } catch {
     return false; // 解析失败不阻断，交给后续请求处理
@@ -187,7 +203,10 @@ export function createSSRFAgent(options: { allowPrivate?: boolean } = {}): Agent
         return cb(new Error(`未找到主机地址: ${hostname}`), '');
       }
       if (!allowPrivate) {
-        for (const item of list) {
+        // 系统 DNS 被代理客户端 Fake IP 模式接管时，解析结果全是 198.18.0.0/15，
+        // 并非目标真实 IP，过滤后再校验，避免公网域名被误拦；真实私网地址仍命中。
+        const real = list.filter((item) => !isProxyFakeIP(item.address));
+        for (const item of real) {
           if (isPrivateIP(item.address)) {
             const blockErr = Object.assign(new Error(`目标地址解析到私有/保留网络 (${item.address})`), {
               code: 'ERR_SSRF_BLOCKED',
